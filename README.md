@@ -179,7 +179,7 @@ PASS  the harness records a false check, a missing exception, a wrong exception,
 PASS  a failed tally lists the failure and exits 1  <-- pinned defect
 PASS  importing the file runs nothing and does not exit
 ...
-629 assertions, 0 failed
+634 assertions, 0 failed
 ```
 
 ## Requirements
@@ -187,7 +187,7 @@ PASS  importing the file runs nothing and does not exit
 Python 3.9 or newer. Standard library only: `urllib`, `json`, `os`, `sys`, `ssl`, `io`,
 `argparse`, `datetime`, `getpass`, `ctypes`, and `tempfile`, `shutil`, `subprocess`, `http.server`,
 `socketserver`, `threading`, `contextlib` and `runpy` in the self-test. It ran on Python 3.13
-on Windows and Python 3.12 on Linux, with 625 assertions on both before the control-character scrub, and 629 on Python 3.13 on Windows after it. Nothing outside the standard
+on Windows and Python 3.12 on Linux, with 625 assertions on both before the control-character scrub, 629 after it, and 634 now on Python 3.13, 3.10 and 3.9 on Windows and 3.12 on Linux. Nothing outside the standard
 library is used, so it should run on the Python that ships with ArcGIS Pro, but it was not run
 there. The self-test also passed with the same 625 assertions (before the scrub) on CPython 3.9.25 and 3.10.20 on the
 Windows workstation, which is the oldest version it was run on.
@@ -287,9 +287,11 @@ python sharewatch.py mirror --old-url https://old.example.org --old-username gis
     --new-url https://new.example.org --new-username gis_admin --verify-host new.example.org
 ```
 
-The two portals are read the same way `snapshot` reads one, then compared. Item ids do not survive
-a copy, so items are paired by title and type, and groups by title with case ignored. Nothing is
-written, not even with `--apply`, which this mode refuses. The calls it makes are the same four
+The two portals are read the same way `snapshot` reads one, then compared. A
+restored portal keeps its item ids and a copy does not, so items are paired by id first. An item
+that is left is paired by the service it points at and its type, when one item on each side has
+that service. The rest are paired by title and type. Groups are paired by title with case ignored.
+Nothing is written, not even with `--apply`, which this mode refuses. The calls it makes are the same four
 REST calls as the other modes: `search`, `community/groups`, `portals/self` and `generateToken`.
 
 A real run against two stub portals holding synthetic data (one item missing, one group lost and
@@ -448,9 +450,9 @@ catches the same outcome from any other edit.
 
 ## What it records
 
-Per item: id, title, owner, type, access, the ids of the groups it is shared to, and the modified
-date. Per group: access and `membershipAccess`. Nothing else. A snapshot sits in a folder for
-months, so it holds what the diff needs and no descriptions, no service urls and no tokens.
+Per item: id, title, owner, type, access, the ids of the groups it is shared to, the modified date,
+and the service path (`Demo/Roads/FeatureServer`) when it points at a service. Per group: access and `membershipAccess`. Nothing else. A snapshot sits in a folder for
+months, so it holds what the diff needs and no descriptions, no host of a service url and no tokens.
 
 Groups are listed by `orgid:` of the portal, whatever `--query` holds, because `--query` is an item
 query and the group search has its own fields, `orgid` among them ([search reference][searchref]).
@@ -617,9 +619,11 @@ too.
   have to be objects keyed by id, because the diff indexes them by id and a JSON list there
   used to reach the operator as a `TypeError` traceback.
 - Deleted groups are not reported. The items that were in them report as `item-left-group`.
-- Mirror pairs items by title and type, trimmed and case ignored. A title that two items share on
-  either side is reported as `mirror-ambiguous` and not compared. A renamed item reads as one
-  `mirror-missing` and one new item. Owners are not compared, because accounts differ after a move.
+- Mirror pairs an item by title and type, trimmed and case ignored, when its id and its service path
+  pair with nothing. A title that two such items share on either side is reported as
+  `mirror-ambiguous` and not compared. A renamed item with a new id and no service reads as one
+  `mirror-missing` and one new item. The service path is the url after `/rest/services/`, so two
+  different services with one path on two servers are taken for a pair. Owners are not compared, because accounts differ after a move.
 - Mirror compares the sharing it can see with the token it was given. An item the account cannot
   see is absent from the snapshot and reads as missing. A token whose account is not an organization administrator makes the run exit 3 with a line saying so, even when nothing differs. Use an administrator token on each side.
 - `--verify-host` compares host names, not ports. Two portals on one host name and two ports are
@@ -627,7 +631,7 @@ too.
 - The empty `groups` call has no signature in a saved response, so `--responses` cannot see it.
   The live comparison does.
 - A mirror read costs one request per group on each portal, the same as the other modes.
-- Coverage is 100 percent branch on Windows (2510 statements, 568 branches), measured with `coverage run --branch`. The Linux host
+- Coverage is 100 percent branch on Windows (2553 statements, 580 branches), measured with `coverage run --branch`. The Linux host
   has no `coverage` module installed, so the Linux run reports the assertion count only. The Windows-only
   `ctypes` console branches run only on Windows, so no Linux coverage figure exists for them.
 

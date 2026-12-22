@@ -419,8 +419,11 @@ def item_record(raw):
     A snapshot is a file that sits in a folder for months. It holds what the
     diff needs and nothing else: no token, no service URL with a token in it,
     no description long enough to be worth a public records request.
+
+    "service" is the part of the url after /rest/services/, which mirror pairs
+    on. It is left out for an item that has none.
     """
-    return {
+    record = {
         "id": raw.get("id"),
         "title": raw.get("title") or "",
         "owner": raw.get("owner") or "",
@@ -429,6 +432,11 @@ def item_record(raw):
         "modified": int(raw.get("modified") or 0),
         "groups": [],
     }
+    path = urllib.parse.urlsplit("%s" % (raw.get("url") or "")).path
+    _host, found, service = path.partition("/rest/services/")
+    if found and service.strip("/"):
+        record["service"] = service.strip("/")
+    return record
 
 
 def group_record(raw):
@@ -827,36 +835,58 @@ def _item_groups(snapshot, item):
     return out
 
 
-def _by_key(snapshot):
-    """Items grouped by (title, type), the only key two portals share.
-
-    Item ids do not survive a copy to another portal, so the id cannot pair
-    them. Two items with one title and type on a side are kept together, and
-    the caller refuses to guess which is which.
-    """
+def _by(items, key_of):
+    """{key: [(id, item)]}, in id order. An item with no key is left out."""
     keyed = {}
-    for iid in sorted(snapshot.get("items", {})):
-        item = snapshot["items"][iid]
-        keyed.setdefault((_norm(item.get("title")), item.get("type") or ""),
-                         []).append(item)
+    for iid in sorted(items):
+        key = key_of(iid, items[iid])
+        if key:
+            keyed.setdefault(key, []).append((iid, items[iid]))
     return keyed
+
+
+def _pair_items(old, new):
+    """[(old items, new items)], one entry for each match and each leftover.
+
+    A restored portal keeps its item ids, and a copy does not. So the id is
+    tried first, then the service an item points at, then its title and type.
+    The first two pair only when exactly one item on each side has the key. Two
+    items with one title and type on a side are kept together, and the caller
+    refuses to guess which is which.
+    """
+    olds, news = dict(old.get("items", {})), dict(new.get("items", {}))
+    pairs = []
+    for key_of in (lambda iid, item: iid,
+                   lambda iid, item: item.get("service") and (
+                       item["service"].lower(), item.get("type") or "")):
+        old_by, new_by = _by(olds, key_of), _by(news, key_of)
+        for key in sorted(set(old_by) & set(new_by)):
+            if len(old_by[key]) == len(new_by[key]) == 1:
+                (was, one), (now, other) = old_by[key][0], new_by[key][0]
+                pairs.append(([one], [other]))
+                del olds[was], news[now]
+    old_by, new_by = [_by(items, lambda iid, item: (
+        _norm(item.get("title")), item.get("type") or ""))
+        for items in (olds, news)]
+    for key in sorted(set(old_by) | set(new_by)):
+        pairs.append(tuple([item for _iid, item in side.get(key, [])]
+                           for side in (old_by, new_by)))
+    return pairs
 
 
 def mirror_diff(old, new, window_minutes=DEFAULT_WINDOW_MINUTES):
     """Compare the sharing of the old portal with the new one.
 
-    Returns (events, stats), events worst first. Items are paired by title and
-    type. Wider on the new portal is reported before narrower, because a cutover
+    Returns (events, stats), events worst first. _pair_items says how items are
+    paired. Wider on the new portal is reported before narrower, because a move
     that exposes something is worse than one that breaks a link. Nothing is
     guessed: a title that two items share on either side is reported, not paired.
     """
-    old_keyed, new_keyed = _by_key(old), _by_key(new)
     new_titles = set(_norm(g.get("title") or gid)
                      for gid, g in new.get("groups", {}).items())
     stats = {"paired": 0, "old_only": 0, "new_only": 0, "ambiguous": 0}
     findings = []
-    for key in sorted(set(old_keyed) | set(new_keyed)):
-        olds, news = old_keyed.get(key, []), new_keyed.get(key, [])
+    for olds, news in _pair_items(old, new):
         if not olds:
             stats["new_only"] += len(news)
             for it in news:
@@ -3102,10 +3132,56 @@ def _self_test():
         "an unknown level on an item that only the new portal has is refused, "
         "as it is for a pair")
     same, sstats = mirror_diff(OLD_MIRROR, OLD_MIRROR)
-    check([ev.kind for ev in same] == ["mirror-ambiguous"]
-          and sstats["paired"] == 9,
-          "a portal compared with itself differs only by the title it cannot "
-          "pair")
+    check(same == [] and sstats["paired"] == len(old_mirror_items)
+          and sstats["ambiguous"] == 0,
+          "a portal compared with itself has no difference, because equal ids "
+          "pair even two items with one title  <-- pinned defect")
+
+    def pair_side(*rows):
+        return build_snapshot("u", "t", dict((raw["id"], item_record(raw))
+                                             for raw in rows), {}, 9, False)
+
+    def raw_item(iid, title, access, service="", itype="Feature Service"):
+        return {"id": iid, "title": title, "access": access, "type": itype,
+                "url": service and "https://h.example.org/x/rest/services/"
+                + service + "?token=T"}
+
+    renamed, rstats = mirror_diff(
+        pair_side(raw_item("same", "Roads", "org")),
+        pair_side(raw_item("same", "Roads 2027", "public")))
+    check([ev.kind for ev in renamed] == ["mirror-public"]
+          and rstats["paired"] == 1,
+          "an item that kept its id and lost its title is still compared  "
+          "<-- pinned defect")
+    moved, mvstats = mirror_diff(
+        pair_side(raw_item("a", "Roads", "org", "Demo/Roads/FeatureServer/0"),
+                  raw_item("b", "Roads", "org", "Demo/Lanes/FeatureServer/0")),
+        pair_side(raw_item("c", "Streets", "public",
+                           "demo/ROADS/FeatureServer/0/"),
+                  raw_item("d", "Lanes", "org", "Demo/Lanes/FeatureServer/0")))
+    check([(ev.kind, i["id"]) for ev in moved for i in ev.items]
+          == [("mirror-public", "c")] and mvstats["paired"] == 2,
+          "two items with one title are told apart by the service each points "
+          "at  <-- pinned defect")
+    shared_path, spstats = mirror_diff(
+        pair_side(raw_item("a", "One", "org", "R/FeatureServer"),
+                  raw_item("b", "Two", "org", "R/FeatureServer")),
+        pair_side(raw_item("c", "Two", "org", "R/FeatureServer"),
+                  raw_item("d", "One", "public", "R/FeatureServer")))
+    check([i["id"] for ev in shared_path for i in ev.items] == ["d"]
+          and spstats["paired"] == 2,
+          "a service that two items point at pairs neither, and their titles "
+          "do  <-- pinned defect")
+    typed_path = mirror_diff(
+        pair_side(raw_item("a", "One", "org", "R/MapServer", "Map Service")),
+        pair_side(raw_item("c", "Two", "org", "R/MapServer", "WMS")))[1]
+    check(typed_path["paired"] == 0,
+          "two item types on one service are not a pair  <-- pinned defect")
+    check("service" not in item_record(raw_item("a", "t", "org"))
+          and item_record(raw_item("a", "t", "org", "R/MapServer"))["service"]
+          == "R/MapServer",
+          "a record holds the service path with no host and no token  "
+          "<-- pinned defect")
     check(describe([], "none") == ["none"], "a quiet comparison has its own words")
     raises(lambda: mirror_diff(
         OLD_MIRROR, build_snapshot("u", "t", {"x": item(
@@ -4252,7 +4328,8 @@ def _self_test():
                        _groups=[])]
     both = serving(FakePortal(same_title, []), lambda: take_snapshot(
         PORTAL, "orgid:ORG123", "TESTTOKEN"))
-    _events, pair_stats = mirror_diff(both, both)
+    _events, pair_stats = mirror_diff(both, dict(both, items=dict(
+        ("new-" + iid, it) for iid, it in both["items"].items())))
     check(pair_stats["paired"] == 2 and pair_stats["ambiguous"] == 0,
           "a feature service and a web map that share a title are two pairs, "
           "not one ambiguous title  <-- pinned defect")
